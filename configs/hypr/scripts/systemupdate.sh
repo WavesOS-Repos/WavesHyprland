@@ -61,7 +61,6 @@ run_step() {
   fi
 }
 
-has_aur() { command -v yay >/dev/null 2>&1 || command -v paru >/dev/null 2>&1; }
 aur_helper() {
   command -v yay >/dev/null 2>&1 && { echo yay; return; }
   command -v paru >/dev/null 2>&1 && { echo paru; return; }
@@ -105,14 +104,14 @@ count_updates() {
 }
 
 run_rice_safe() {
-  [[ -x "$RICE_UPDATE" ]] || chmod +x "$RICE_UPDATE" 2>/dev/null || true
   [[ -f "$RICE_UPDATE" ]] || { echo -e "${RED}Missing rice-update.sh${RST}"; return 1; }
+  chmod +x "$RICE_UPDATE" 2>/dev/null || true
   bash "$RICE_UPDATE" safe
 }
 
 run_rice_reset() {
-  [[ -x "$RICE_UPDATE" ]] || chmod +x "$RICE_UPDATE" 2>/dev/null || true
   [[ -f "$RICE_UPDATE" ]] || { echo -e "${RED}Missing rice-update.sh${RST}"; return 1; }
+  chmod +x "$RICE_UPDATE" 2>/dev/null || true
   bash "$RICE_UPDATE" reset
 }
 
@@ -133,13 +132,13 @@ echo -e "  ${BOLD}Flatpak user:${RST}    ${YLW}${FLATPAK_USER}${RST}"
 echo -e "  ${BOLD}Flatpak system:${RST}  ${YLW}${FLATPAK_SYSTEM}${RST}"
 echo
 echo -e "${YLW}Choose:${RST}"
-echo "  [1] Update everything (OS: Pacman + AUR + Flatpak + Hyprpm)"
+echo "  [1] Update everything (OS + rice safe — not reset)"
 echo "  [2] Official packages only"
 echo "  [3] AUR packages only"
 echo "  [4] Flatpak only"
 echo "  [5] Hyprpm only"
-echo "  [6] Update rice (safe)     — new features, keep your edits"
-echo "  [7] Reset rice             — full stock reinstall (type RESET)"
+echo "  [6] Update rice (safe)     — keep user keybinds + user autostart"
+echo "  [7] Reset rice             — full stock (type RESET)"
 echo "  [q] Quit"
 echo
 read -r -p "  Choice: " choice
@@ -150,12 +149,9 @@ case "$choice" in
   *) echo -e "${RED}Invalid choice.${RST}"; pause_and_exit; exit 1 ;;
 esac
 
-# sudo for OS ops and rice (packages)
-if [[ "$choice" =~ ^[1234567]$ ]]; then
-  if ! prepare_sudo; then
-    pause_and_exit
-    exit 1
-  fi
+if ! prepare_sudo; then
+  pause_and_exit
+  exit 1
 fi
 
 case "$choice" in
@@ -163,7 +159,7 @@ case "$choice" in
     run_step "Pacman + AUR" update_everything_arch
     run_step "Flatpak" update_flatpak
     run_step "Hyprpm" update_hyprpm
-    # rice NOT included
+    run_step "WavesHyprland rice (safe)" run_rice_safe
     ;;
   2) run_step "Official packages" update_official ;;
   3) run_step "AUR packages" update_aur ;;

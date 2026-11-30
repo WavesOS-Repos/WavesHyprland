@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# WavesOS / WavesHyprland — safe rice update + reset
-# Usage:
-#   rice-update.sh safe
-#   rice-update.sh reset
-
+# WavesOS rice-update — safe | reset
+# Never overwrites: keybinds-user.lua, user autostart marker block
+# May update: everything else under managed configs
 set -uo pipefail
 
 MODE="${1:-safe}"
@@ -28,31 +26,27 @@ KEYBINDS_ADDED=()
 KEYBINDS_SKIPPED=()
 CLEANED=()
 OBSOLETE_REMOVED=()
-OBSOLETE_SKIPPED=()
 
-log()  { printf '%s\n' "$*" | tee -a "$LOG" >/dev/null; printf '%b\n' "$*"; }
+BEGIN_MARK='-- >>> WAVESOS-USER-AUTOSTART-BEGIN'
+END_MARK='-- <<< WAVESOS-USER-AUTOSTART-END'
+
+mkdir -p "$SHARE" "$SHARE/backups"
+: >"$LOG"
+
 info() { printf '%b%s%b\n' "$CYN" "$*" "$RST" | tee -a "$LOG" >/dev/null; }
 ok()   { printf '%b%s%b\n' "$GRN" "$*" "$RST" | tee -a "$LOG" >/dev/null; }
 warn() { printf '%b%s%b\n' "$YLW" "$*" "$RST" | tee -a "$LOG" >/dev/null; }
 err()  { printf '%b%s%b\n' "$RED" "$*" "$RST" | tee -a "$LOG" >/dev/null; }
 
-mkdir -p "$SHARE" "$SHARE/backups"
-: >"$LOG"
-
-file_hash() {
-  sha256sum "$1" 2>/dev/null | awk '{print $1}'
-}
+file_hash() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
 
 manifest_get() {
-  local key="$1"
   [[ -f "$MANIFEST" ]] || return 1
-  awk -F '\t' -v k="$key" '$1==k {print $2; exit}' "$MANIFEST"
+  awk -F '\t' -v k="$1" '$1==k {print $2; exit}' "$MANIFEST"
 }
 
 manifest_set() {
-  local key="$1" hash="$2"
-  mkdir -p "$(dirname "$MANIFEST")"
-  local tmp
+  local key="$1" hash="$2" tmp
   tmp="$(mktemp)"
   if [[ -f "$MANIFEST" ]]; then
     awk -F '\t' -v k="$key" '$1!=k {print}' "$MANIFEST" >"$tmp"
@@ -63,22 +57,6 @@ manifest_set() {
   mv "$tmp" "$MANIFEST"
 }
 
-is_protected() {
-  local rel="$1"
-  case "$rel" in
-    hypr/configs/keybinds-user.lua|\
-    hypr/configs/monitors.lua|\
-    hypr/configs/plugins.lua|\
-    hypr/matugen-colors.lua|\
-    waybar/config|waybar/style.css|\
-    wallfliper/state.json|\
-    hypr/plugins/*)
-      return 0
-      ;;
-  esac
-  return 1
-}
-
 backup_file() {
   local src="$1"
   [[ -e "$src" ]] || return 0
@@ -87,59 +65,138 @@ backup_file() {
   cp -a "$src" "$BACKUP_ROOT/$rel" 2>/dev/null || true
 }
 
+# Full-file never overwrite
+is_never_overwrite() {
+  case "$1" in
+    hypr/configs/keybinds-user.lua) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 ensure_repo() {
-  info "Syncing WavesHyprland repository…"
+  info "Syncing WavesHyprland…"
   if [[ -d "$REPO_DIR/.git" ]]; then
-    git -C "$REPO_DIR" fetch --depth 1 origin 2>>"$LOG" || { err "git fetch failed"; return 1; }
-    git -C "$REPO_DIR" reset --hard origin/main 2>>"$LOG" \
-      || git -C "$REPO_DIR" reset --hard origin/master 2>>"$LOG" \
+    git -C "$REPO_DIR" fetch --depth 1 origin >>"$LOG" 2>&1 || { err "git fetch failed"; return 1; }
+    git -C "$REPO_DIR" reset --hard origin/main >>"$LOG" 2>&1 \
+      || git -C "$REPO_DIR" reset --hard origin/master >>"$LOG" 2>&1 \
       || { err "git reset failed"; return 1; }
   else
     rm -rf "$REPO_DIR"
-    git clone --depth 1 "$REPO_URL" "$REPO_DIR" 2>>"$LOG" || { err "git clone failed"; return 1; }
+    git clone --depth 1 "$REPO_URL" "$REPO_DIR" >>"$LOG" 2>&1 || { err "git clone failed"; return 1; }
   fi
-  ok "Repo ready: $REPO_DIR"
+  ok "Repo: $REPO_DIR"
 }
 
 install_missing_packages() {
   local pac="$REPO_DIR/packages/pacman.txt"
   local aur="$REPO_DIR/packages/aur.txt"
   local pkg
-
   if [[ -f "$pac" ]]; then
     while IFS= read -r pkg || [[ -n "$pkg" ]]; do
-      [[ -z "$pkg" || "$pkg" =~ ^# ]] && continue
+      [[ -z "$pkg" || "$pkg" =~ ^[[:space:]]*# ]] && continue
       pacman -Q "$pkg" &>/dev/null && continue
-      info "Installing package: $pkg"
+      info "pacman: $pkg"
       if sudo -n pacman -S --needed --noconfirm "$pkg" >>"$LOG" 2>&1; then
         PKGS+=("$pkg")
       else
-        warn "Failed package: $pkg"
+        warn "failed: $pkg"
       fi
     done <"$pac"
   fi
-
   if [[ -f "$aur" ]] && command -v yay &>/dev/null; then
     while IFS= read -r pkg || [[ -n "$pkg" ]]; do
-      [[ -z "$pkg" || "$pkg" =~ ^# ]] && continue
+      [[ -z "$pkg" || "$pkg" =~ ^[[:space:]]*# ]] && continue
       pacman -Q "$pkg" &>/dev/null && continue
-      info "Installing AUR: $pkg"
+      info "AUR: $pkg"
       if yay -S --needed --noconfirm "$pkg" >>"$LOG" 2>&1; then
         PKGS+=("$pkg")
       else
-        warn "Failed AUR: $pkg"
+        warn "failed AUR: $pkg"
       fi
     done <"$aur"
   fi
 }
 
-# Deploy one file from repo configs/ → ~/.config/
-deploy_stock_file() {
+# Extract user autostart block (with markers). Empty if none.
+extract_user_autostart() {
+  local file="$1"
+  [[ -f "$file" ]] || { REPLY=""; return 0; }
+  if ! grep -qF "$BEGIN_MARK" "$file" 2>/dev/null; then
+    REPLY=""
+    return 0
+  fi
+  REPLY="$(awk -v b="$BEGIN_MARK" -v e="$END_MARK" '
+    $0 ~ b {capture=1}
+    capture {print}
+    $0 ~ e {capture=0}
+  ' "$file")"
+}
+
+# Stock body from repo file = everything outside user markers
+stock_autostart_body() {
+  local file="$1"
+  awk -v b="$BEGIN_MARK" -v e="$END_MARK" '
+    $0 ~ b {skip=1; next}
+    $0 ~ e {skip=0; next}
+    !skip {print}
+  ' "$file"
+}
+
+merge_autostart() {
+  local src="$REPO_DIR/configs/hypr/configs/autostart.lua"
+  local dst="$CONFIG/hypr/configs/autostart.lua"
+  [[ -f "$src" ]] || return 0
+
+  mkdir -p "$(dirname "$dst")"
+  local user_block stock_body
+  extract_user_autostart "$dst"
+  user_block="$REPLY"
+  stock_body="$(stock_autostart_body "$src")"
+
+  if [[ -z "$user_block" ]]; then
+    user_block="${BEGIN_MARK}
+-- auto-generated by autostart-editor.sh — do not edit this block by hand
+${END_MARK}"
+  fi
+
+  backup_file "$dst"
+  {
+    printf '%s\n\n' "$stock_body"
+    printf '%s\n' "$user_block"
+  } >"$dst"
+
+  UPDATED+=("hypr/configs/autostart.lua (stock merged, user block kept)")
+  manifest_set "hypr/configs/autostart.lua" "$(file_hash "$dst")"
+  ok "autostart.lua merged (user block preserved)"
+}
+
+deploy_file() {
   local src="$1"
   local rel="${src#"$REPO_DIR/configs/"}"
   local dst="$CONFIG/$rel"
 
-  is_protected "$rel" && { SKIPPED+=("$rel (protected)"); return 0; }
+  # skip huge qylock media if present under configs
+  case "$rel" in
+    qylock/themes/*|qylock/Assets/*) return 0 ;;
+  esac
+
+  if is_never_overwrite "$rel"; then
+    if [[ ! -e "$dst" ]]; then
+      mkdir -p "$(dirname "$dst")"
+      cp -a "$src" "$dst"
+      NEW_FILES+=("$rel")
+      manifest_set "$rel" "$(file_hash "$dst")"
+    else
+      SKIPPED+=("$rel (user-owned)")
+    fi
+    return 0
+  fi
+
+  # special merge
+  if [[ "$rel" == "hypr/configs/autostart.lua" ]]; then
+    merge_autostart
+    return 0
+  fi
 
   if [[ ! -e "$dst" ]]; then
     mkdir -p "$(dirname "$dst")"
@@ -149,141 +206,82 @@ deploy_stock_file() {
     return 0
   fi
 
-  local old_stock
-  old_stock="$(manifest_get "$rel" || true)"
-  local cur
-  cur="$(file_hash "$dst")"
-
-  # User-modified since last stock apply
-  if [[ -n "$old_stock" && "$cur" != "$old_stock" ]]; then
-    SKIPPED+=("$rel (user modified)")
-    return 0
-  fi
-
-  # Same as new stock — nothing to do
-  local new_hash
+  # Everything else: update from stock (user keybinds + user autostart excluded above)
+  local new_hash cur
   new_hash="$(file_hash "$src")"
+  cur="$(file_hash "$dst")"
   if [[ "$cur" == "$new_hash" ]]; then
     manifest_set "$rel" "$new_hash"
     return 0
   fi
 
-  # Unmodified stock or first tracked → update
   backup_file "$dst"
+  mkdir -p "$(dirname "$dst")"
   cp -a "$src" "$dst"
   UPDATED+=("$rel")
   manifest_set "$rel" "$(file_hash "$dst")"
 }
 
-deploy_tree_safe() {
-  local sub="$1"
-  local root="$REPO_DIR/configs/$sub"
-  [[ -d "$root" ]] || return 0
+deploy_all_configs() {
+  local root="$REPO_DIR/configs"
+  [[ -d "$root" ]] || { warn "No configs/ in repo"; return 0; }
   while IFS= read -r -d '' f; do
-    deploy_stock_file "$f"
+    deploy_file "$f"
   done < <(find "$root" -type f \
     ! -name 'PLACEHOLDER.txt' ! -name '.gitkeep' \
-    ! -path '*/qylock/themes/*' ! -path '*/qylock/Assets/*' \
     -print0 2>/dev/null)
 }
 
-migrate_keybinds() {
-  local stock="$CONFIG/hypr/configs/keybinds-stock.lua"
-  local user="$CONFIG/hypr/configs/keybinds-user.lua"
-  local legacy="$CONFIG/hypr/configs/keybinds.lua"
-  local rstock="$REPO_DIR/configs/hypr/configs/keybinds-stock.lua"
-  local ruser="$REPO_DIR/configs/hypr/configs/keybinds-user.lua"
-
-  mkdir -p "$CONFIG/hypr/configs"
-
-  if [[ -f "$legacy" && ! -f "$user" ]]; then
-    backup_file "$legacy"
-    cp -a "$legacy" "$user"
-    ok "Migrated keybinds.lua → keybinds-user.lua"
-  fi
-
-  if [[ -f "$rstock" ]]; then
-    deploy_stock_file "$rstock"
-  fi
-  if [[ -f "$ruser" && ! -f "$user" ]]; then
-    cp -a "$ruser" "$user"
-    NEW_FILES+=("hypr/configs/keybinds-user.lua")
-  fi
-  [[ -f "$user" ]] || printf '%s\n' "-- User keybinds (never overwritten by rice update)" >"$user"
-}
-
-chord_in_file() {
-  local chord="$1" file="$2"
-  [[ -f "$file" ]] || return 1
-  # Normalize: strip spaces for search
-  local c="${chord// /}"
-  grep -qiE "${c//+/\\+}" "$file" 2>/dev/null
-}
-
-process_new_keybinds() {
+process_keybind_prompts() {
   local tsv="$REPO_DIR/configs/hypr/configs/stock-keybinds.tsv"
   local user="$CONFIG/hypr/configs/keybinds-user.lua"
   local stock="$CONFIG/hypr/configs/keybinds-stock.lua"
   [[ -f "$tsv" ]] || return 0
+  mkdir -p "$(dirname "$user")"
+  [[ -f "$user" ]] || printf '%s\n' "-- User keybinds" >"$user"
 
-  local chord label note line newbind
-  while IFS=$'\t' read -r chord label note || [[ -n "$chord" ]]; do
-    [[ -z "$chord" || "$chord" =~ ^# ]] && continue
-    label="${label:-new feature}"
-    note="${note:-}"
-
-    if chord_in_file "$chord" "$stock" || chord_in_file "$chord" "$user"; then
-      # If already present as this feature, skip quietly
-      if chord_in_file "$chord" "$user" || chord_in_file "$chord" "$stock"; then
-        # Conflict if user has same chord for something else — still prompt only when
-        # stock-keybinds says it's new AND chord exists in user file
-        if chord_in_file "$chord" "$user"; then
-          echo
-          warn "Keybind conflict for new feature: $label"
-          echo -e "  Default: ${BOLD}${chord}${RST}  (${note})"
-          echo "  Already used in your keybinds-user.lua"
-          echo "  Enter a new chord (e.g. SUPER+ALT+P), or [s] to skip:"
-          read -r -p "  > " newbind || newbind=s
-          if [[ -z "$newbind" || "$newbind" == s || "$newbind" == S ]]; then
-            KEYBINDS_SKIPPED+=("$label ($chord)")
-            continue
-          fi
-          {
-            echo ""
-            echo "-- added by rice-update: $label"
-            echo "-- TODO: wire dispatcher for: $note"
-            echo "-- chord: $newbind"
-          } >>"$user"
-          KEYBINDS_ADDED+=("$newbind → $label (manual wire if needed)")
-          continue
-        fi
+  local chord label note newbind
+  while IFS=$'\t' read -r chord label note || [[ -n "${chord:-}" ]]; do
+    [[ -z "${chord:-}" || "$chord" =~ ^# ]] && continue
+    label="${label:-feature}"
+    # if chord already in stock or user, prompt only if in user (possible conflict)
+    if grep -qF "$chord" "$user" 2>/dev/null; then
+      echo
+      warn "Keybind may conflict: $chord ($label)"
+      echo "  Enter new chord, or [s] skip:"
+      read -r -p "  > " newbind || newbind=s
+      if [[ -z "$newbind" || "$newbind" == s || "$newbind" == S ]]; then
+        KEYBINDS_SKIPPED+=("$label ($chord)")
+      else
+        {
+          echo ""
+          echo "-- rice-update: $label (was $chord)"
+          echo "-- TODO: add hl.bind for chord: $newbind  ($note)"
+        } >>"$user"
+        KEYBINDS_ADDED+=("$newbind → $label")
       fi
-      continue
     fi
   done <"$tsv"
 }
 
 cleanup_after() {
   info "Cleanup…"
-  # temps
-  rm -f /tmp/waveshyprland-* /tmp/waves-*-err* 2>/dev/null || true
-  CLEANED+=("temp files")
+  rm -f /tmp/waveshyprland-* 2>/dev/null || true
+  CLEANED+=("temps")
 
-  # broken symlinks in managed dirs
   local d
   for d in "$CONFIG/hypr" "$CONFIG/waybar" "$SHARE"; do
     [[ -d "$d" ]] || continue
     while IFS= read -r -d '' l; do
-      rm -f "$l" && CLEANED+=("broken link: $l")
+      rm -f "$l" && CLEANED+=("broken: $l")
     done < <(find "$d" -xtype l -print0 2>/dev/null)
   done
 
-  # obsolete stock paths
-  local obs="$REPO_DIR/packages/obsolete-stock.txt"
+  local obs="$REPO_DIR/packages/obsolete-stock.txt" rel dst cur old
   if [[ -f "$obs" ]]; then
-    local rel dst cur old
-    while IFS= read -r rel || [[ -n "$rel" ]]; do
-      [[ -z "$rel" || "$rel" =~ ^# ]] && continue
+    while IFS= read -r rel || [[ -n "${rel:-}" ]]; do
+      [[ -z "${rel:-}" || "$rel" =~ ^# ]] && continue
+      is_never_overwrite "$rel" && continue
       dst="$CONFIG/$rel"
       [[ -e "$dst" ]] || continue
       old="$(manifest_get "$rel" || true)"
@@ -292,88 +290,60 @@ cleanup_after() {
         backup_file "$dst"
         rm -f "$dst"
         OBSOLETE_REMOVED+=("$rel")
-      else
-        OBSOLETE_SKIPPED+=("$rel")
       fi
     done <"$obs"
   fi
 
-  # prune old backups (keep 5)
   local bcount
   bcount="$(find "$SHARE/backups" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"
   if (( bcount > 5 )); then
     find "$SHARE/backups" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' \
       | sort -n | head -n $((bcount - 5)) | awk '{print $2}' \
-      | while read -r oldb; do rm -rf "$oldb"; CLEANED+=("old backup pruned"); done
+      | while read -r oldb; do rm -rf "$oldb"; done
+    CLEANED+=("pruned old backups")
   fi
-
   git -C "$REPO_DIR" gc --auto 2>/dev/null || true
 }
 
+soft_reload() {
+  command -v hyprctl &>/dev/null && hyprctl reload >/dev/null 2>&1 || true
+  pkill -RTMIN+8 waybar 2>/dev/null || true
+}
+
 write_version() {
-  local ver
-  ver="$(cat "$REPO_DIR/VERSION" 2>/dev/null || echo unknown)"
-  printf '%s\n' "$ver" >"$VERSION_FILE"
+  cat "$REPO_DIR/VERSION" 2>/dev/null >"$VERSION_FILE" || echo unknown >"$VERSION_FILE"
 }
 
 summary() {
-  local ver_old ver_new
-  ver_old="$(cat "$VERSION_FILE" 2>/dev/null || echo none)"
-  ver_new="$(cat "$REPO_DIR/VERSION" 2>/dev/null || echo unknown)"
-  # version file already written — show previous from log header if needed
+  local ver
+  ver="$(cat "$VERSION_FILE" 2>/dev/null || echo unknown)"
   echo
   echo -e "${BOLD}────────────────────────────────────────${RST}"
-  echo -e "${BOLD}  WavesHyprland update summary${RST}"
+  echo -e "${BOLD}  WavesHyprland summary (${MODE})${RST}"
   echo -e "${BOLD}────────────────────────────────────────${RST}"
-  echo -e "  Mode:     ${MODE}"
-  echo -e "  Version:  ${ver_new}"
-  echo -e "  Backup:   ${BACKUP_ROOT}"
-  echo -e "  Log:      ${LOG}"
-  echo
-  echo -e "  Packages installed: ${#PKGS[@]}"
+  echo "  Version:  $ver"
+  echo "  Backup:   $BACKUP_ROOT"
+  echo "  Log:      $LOG"
+  echo "  Packages: ${#PKGS[@]}"
   ((${#PKGS[@]})) && printf '    - %s\n' "${PKGS[@]}"
-  echo -e "  Files updated:      ${#UPDATED[@]}"
+  echo "  Updated:  ${#UPDATED[@]}"
   ((${#UPDATED[@]})) && printf '    - %s\n' "${UPDATED[@]}"
-  echo -e "  New files:          ${#NEW_FILES[@]}"
+  echo "  New:      ${#NEW_FILES[@]}"
   ((${#NEW_FILES[@]})) && printf '    - %s\n' "${NEW_FILES[@]}"
-  echo -e "  Skipped (yours):    ${#SKIPPED[@]}"
+  echo "  Skipped:  ${#SKIPPED[@]}"
   ((${#SKIPPED[@]})) && printf '    - %s\n' "${SKIPPED[@]}"
-  echo -e "  Keybinds added:     ${#KEYBINDS_ADDED[@]}"
-  ((${#KEYBINDS_ADDED[@]})) && printf '    - %s\n' "${KEYBINDS_ADDED[@]}"
-  echo -e "  Keybinds skipped:   ${#KEYBINDS_SKIPPED[@]}"
-  ((${#KEYBINDS_SKIPPED[@]})) && printf '    - %s\n' "${KEYBINDS_SKIPPED[@]}"
-  echo -e "  Obsolete removed:   ${#OBSOLETE_REMOVED[@]}"
-  echo -e "  Cleanup notes:      ${#CLEANED[@]}"
+  echo "  Keybinds: added=${#KEYBINDS_ADDED[@]} skipped=${#KEYBINDS_SKIPPED[@]}"
+  echo "  Obsolete removed: ${#OBSOLETE_REMOVED[@]}"
+  echo -e "${BLU}  User keybinds + user autostart block: preserved${RST}"
   echo -e "${BOLD}────────────────────────────────────────${RST}"
-  echo -e "${BLU}Plugins: enable state was not changed.${RST}"
-}
-
-soft_reload() {
-  if command -v hyprctl &>/dev/null; then
-    hyprctl reload >/dev/null 2>&1 && ok "hyprctl reload" || warn "hyprctl reload failed"
-  fi
-  pkill -RTMIN+8 waybar 2>/dev/null || true
 }
 
 mode_safe() {
   ensure_repo || return 1
   mkdir -p "$BACKUP_ROOT"
   install_missing_packages
-  migrate_keybinds
-
-  # Prefer scripts + hypr stock configs; full configs/ tree with protection
-  if [[ -d "$REPO_DIR/configs/hypr/scripts" ]]; then
-    deploy_tree_safe "hypr/scripts"
-  fi
-  if [[ -d "$REPO_DIR/configs/hypr/configs" ]]; then
-    deploy_tree_safe "hypr/configs"
-  fi
-  # other components (missing + unmodified only)
-  for sub in waybar rofi eww matugen kitty wlogout swaync; do
-    deploy_tree_safe "$sub"
-  done
-
-  process_new_keybinds
+  deploy_all_configs
+  process_keybind_prompts
   soft_reload
   cleanup_after
   write_version
@@ -382,44 +352,23 @@ mode_safe() {
 
 mode_reset() {
   echo -e "${RED}${BOLD}"
-  echo "  This will REINSTALL WavesHyprland stock configs."
-  echo "  Your custom keybinds/layouts may be overwritten."
+  echo "  Full rice reset. User keybinds-user.lua is still preserved."
+  echo "  Type RESET to continue:"
   echo -e "${RST}"
-  echo "  Type RESET (all caps) to continue, or anything else to abort:"
   read -r -p "  > " conf
-  [[ "$conf" == "RESET" ]] || { warn "Reset aborted."; return 1; }
+  [[ "$conf" == "RESET" ]] || { warn "Aborted."; return 1; }
 
   ensure_repo || return 1
   mkdir -p "$BACKUP_ROOT"
-  # backup managed trees
-  for d in hypr waybar rofi eww matugen kitty wlogout swaync wallfliper; do
+  for d in hypr waybar rofi eww matugen kitty wlogout swaync; do
     [[ -d "$CONFIG/$d" ]] && cp -a "$CONFIG/$d" "$BACKUP_ROOT/$d" 2>/dev/null || true
   done
-
   install_missing_packages
-
-  # full copy of configs (still skip enormous qylock media if present under configs)
-  if [[ -d "$REPO_DIR/configs" ]]; then
-    while IFS= read -r -d '' f; do
-      local rel="${f#"$REPO_DIR/configs/"}"
-      case "$rel" in
-        qylock/themes/*|qylock/Assets/*) continue ;;
-      esac
-      local dst="$CONFIG/$rel"
-      mkdir -p "$(dirname "$dst")"
-      cp -a "$f" "$dst"
-      manifest_set "$rel" "$(file_hash "$dst")"
-      UPDATED+=("$rel")
-    done < <(find "$REPO_DIR/configs" -type f \
-      ! -name 'PLACEHOLDER.txt' -print0 2>/dev/null)
-  fi
-
-  migrate_keybinds
+  deploy_all_configs
   soft_reload
   cleanup_after
   write_version
   summary
-  ok "Reset complete. Backup: $BACKUP_ROOT"
 }
 
 case "$MODE" in
