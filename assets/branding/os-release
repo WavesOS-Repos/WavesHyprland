@@ -1,0 +1,11 @@
+NAME="WavesOS"
+PRETTY_NAME="WavesOS"
+ID=wavesos
+ID_LIKE=arch
+BUILD_ID=rolling
+ANSI_COLOR="0;36"
+HOME_URL="https://wavesos.org"
+DOCUMENTATION_URL="https://docs.wavesos.org"
+SUPPORT_URL="https://github.com/WavesOS-Repos"
+BUG_REPORT_URL="https://github.com/WavesOS-Repos/WavesHyprland/issues"
+LOGO=wavesos

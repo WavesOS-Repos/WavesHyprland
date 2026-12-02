@@ -140,3 +140,9 @@ if command -v eww &>/dev/null; then
     bash "${SCRIPTS}/eww-widget.sh" --ensure >/dev/null 2>&1 || true
   fi
 fi
+# WavesOS branding (os-release, motd, GRUB, logo)
+if [[ -f "$ROOT/scripts/brand-wavesos.sh" ]]; then
+  bash "$ROOT/scripts/brand-wavesos.sh" || warn "brand-wavesos.sh reported errors"
+else
+  warn "scripts/brand-wavesos.sh missing — skip branding"
+fi
